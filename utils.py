@@ -1,84 +1,159 @@
+# utils.py
 import os
-import torch
+import glob
+import random
 import numpy as np
-from typing import Dict, List, Tuple, Optional
-import warnings
-warnings.filterwarnings('ignore')
+import pandas as pd
+import torch
+from scipy import stats
+from tqdm import tqdm
+
+from config import Config
 
 
-def set_seed(seed: int = 42):
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    np.random.seed(seed)
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
 
-def get_device():
-    if torch.cuda.is_available():
-        return torch.device('cuda')
-    return torch.device('cpu')
+def list_csv_files(data_dir):
+    return sorted(glob.glob(os.path.join(data_dir, "*.csv")))
 
 
-def get_device_info():
-    if torch.cuda.is_available():
-        return {
-            'device': 'cuda',
-            'device_count': torch.cuda.device_count(),
-            'device_name': torch.cuda.get_device_name(0),
-            'memory_allocated': torch.cuda.memory_allocated(0) / 1024**3,
-            'memory_reserved': torch.cuda.memory_reserved(0) / 1024**3,
-            'memory_total': torch.cuda.get_device_properties(0).total_memory / 1024**3
-        }
-    return {'device': 'cpu', 'device_count': 0}
+def dtw_distance(x, y, window=None):
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    n, m = len(x), len(y)
+    if n == 0 or m == 0:
+        return np.inf
+    if window is None:
+        window = max(n, m)
+    INF = 1e18
+    D = np.full((n + 1, m + 1), INF)
+    D[0, 0] = 0.0
+    for i in range(1, n + 1):
+        lo = max(1, i - window)
+        hi = min(m, i + window)
+        for j in range(lo, hi + 1):
+            cost = (x[i - 1] - y[j - 1]) ** 2
+            D[i, j] = cost + min(D[i - 1, j], D[i, j - 1], D[i - 1, j - 1])
+    return float(np.sqrt(D[n, m]))
 
 
-def ensure_dir(path: str):
-    if not os.path.exists(path):
-        os.makedirs(path)
+def tail_dependence(x, y, q=0.1):
+    x = np.asarray(x)
+    y = np.asarray(y)
+    n = min(len(x), len(y))
+    if n < 20:
+        return 0.0, 0.0
+    x, y = x[-n:], y[-n:]
+    ux = np.quantile(x, 1 - q)
+    uy = np.quantile(y, 1 - q)
+    lx = np.quantile(x, q)
+    ly = np.quantile(y, q)
+    up = np.mean((x >= ux) & (y >= uy)) / max(q, 1e-6)
+    lo = np.mean((x <= lx) & (y <= ly)) / max(q, 1e-6)
+    return float(np.clip(up, 0, 1)), float(np.clip(lo, 0, 1))
 
 
-def compute_metrics(pred: torch.Tensor, target: torch.Tensor) -> Dict:
-    mse = torch.nn.functional.mse_loss(pred, target).item()
-    mae = torch.nn.functional.l1_loss(pred, target).item()
-    return {'mse': mse, 'mae': mae}
+def granger_cause(x, y, maxlag=3):
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    n = min(len(x), len(y))
+    if n < maxlag + 10:
+        return 1.0
+    x, y = x[-n:], y[-n:]
+    x = np.diff(x)
+    y = np.diff(y)
+    n = len(y)
+    if n < maxlag + 5:
+        return 1.0
+
+    Y = y[maxlag:]
+    X_lag = np.column_stack([y[maxlag - k: n - k] for k in range(1, maxlag + 1)])
+    X_full = np.column_stack(
+        [X_lag] + [x[maxlag - k: n - k] for k in range(1, maxlag + 1)]
+    )
+    X_lag = np.column_stack([np.ones(len(Y)), X_lag])
+    X_full = np.column_stack([np.ones(len(Y)), X_full])
+
+    try:
+        beta_r, *_ = np.linalg.lstsq(X_lag, Y, rcond=None)
+        res_r = np.sum((Y - X_lag @ beta_r) ** 2)
+        beta_f, *_ = np.linalg.lstsq(X_full, Y, rcond=None)
+        res_f = np.sum((Y - X_full @ beta_f) ** 2)
+    except np.linalg.LinAlgError:
+        return 1.0
+
+    df1 = maxlag
+    df2 = len(Y) - X_full.shape[1]
+    if df2 <= 0 or res_f <= 1e-12:
+        return 1.0
+    F = ((res_r - res_f) / df1) / (res_f / df2)
+    F = max(F, 0.0)
+    p = 1.0 - stats.f.cdf(F, df1, df2)
+    return float(p)
 
 
-def move_to_device(data: Dict, device: torch.device) -> Dict:
-    if device.type == 'cpu':
-        return data
-
-    result = {}
-    for key, value in data.items():
-        if isinstance(value, torch.Tensor):
-            result[key] = value.to(device)
-        elif isinstance(value, dict):
-            result[key] = move_to_device(value, device)
-        elif isinstance(value, list):
-            result[key] = [v.to(device) if isinstance(v, torch.Tensor) else v for v in value]
-        else:
-            result[key] = value
-    return result
+def ic(y_true, y_pred):
+    y_true = np.asarray(y_true).flatten()
+    y_pred = np.asarray(y_pred).flatten()
+    if len(y_true) < 3:
+        return 0.0
+    rho, _ = stats.spearmanr(y_pred, y_true)
+    if np.isnan(rho):
+        return 0.0
+    return float(rho)
 
 
-class AverageMeter:
-    def __init__(self):
-        self.reset()
-
-    def reset(self):
-        self.val = 0
-        self.avg = 0
-        self.sum = 0
-        self.count = 0
-
-    def update(self, val, n=1):
-        self.val = val
-        self.sum += val * n
-        self.count += n
-        self.avg = self.sum / self.count
+def rank_ic(y_true, y_pred):
+    return ic(y_true, y_pred)
 
 
-def print_gpu_memory():
-    if torch.cuda.is_available():
-        print(f"GPU:  {torch.cuda.memory_allocated() / 1024**3:.2f}GB, "
-              f"{torch.cuda.memory_reserved() / 1024**3:.2f}GB")
+def mse(y_true, y_pred):
+    y_true = np.asarray(y_true).flatten()
+    y_pred = np.asarray(y_pred).flatten()
+    return float(np.mean((y_true - y_pred) ** 2))
+
+
+def mae(y_true, y_pred):
+    y_true = np.asarray(y_true).flatten()
+    y_pred = np.asarray(y_pred).flatten()
+    return float(np.mean(np.abs(y_true - y_pred)))
+
+
+def r2_score(y_true, y_pred):
+    y_true = np.asarray(y_true).flatten()
+    y_pred = np.asarray(y_pred).flatten()
+    ss_res = np.sum((y_true - y_pred) ** 2)
+    ss_tot = np.sum((y_true - np.mean(y_true)) ** 2) + 1e-12
+    return float(1 - ss_res / ss_tot)
+
+
+def dense_to_sparse_edge_index(adj):
+    nz = np.nonzero(adj)
+    if len(nz[0]) == 0:
+        return torch.zeros((2, 0), dtype=torch.long), torch.zeros((0,), dtype=torch.float)
+    vals = adj[nz]
+    edge_index = torch.tensor(np.vstack(nz), dtype=torch.long)
+    edge_weight = torch.tensor(vals, dtype=torch.float)
+    return edge_index, edge_weight
+
+
+def normalize_adj(A):
+    A = np.asarray(A, dtype=np.float64)
+    d = A.sum(axis=1)
+    d[d == 0] = 1.0
+    d_inv_sqrt = 1.0 / np.sqrt(d)
+    return A * d_inv_sqrt[:, None] * d_inv_sqrt[None, :]
+
+
+def ascii_bar(iterable, **kwargs):
+    """Wrap tqdm with an ASCII bar to avoid terminal encoding issues."""
+    kwargs.setdefault("ascii", True)
+    kwargs.setdefault("ncols", 80)
+    return tqdm(iterable, **kwargs)
